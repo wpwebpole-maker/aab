@@ -1,0 +1,8 @@
+{
+  "name": "WPWebpole AAB",
+  "description": "Convert application ZIP archives into structured Android App Bundle (.aab) packages directly in your browser.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

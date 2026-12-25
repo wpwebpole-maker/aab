@@ -1,0 +1,60 @@
+@import "tailwindcss";
+
+@theme {
+  --font-display: "Plus Jakarta Sans", ui-sans-serif, system-ui, sans-serif;
+  --font-sans: "DM Sans", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+}
+
+@layer base {
+  html {
+    font-family: var(--font-sans);
+    color: #0F172A;
+    background-color: #F8FAFC;
+  }
+
+  h1, h2, h3, h4 {
+    font-family: var(--font-display);
+    text-wrap: balance;
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.wp-gradient {
+  background-image: linear-gradient(135deg, #0052FF 0%, #0082D6 52%, #00B5A3 100%);
+}
+
+.wp-gradient-hover:hover {
+  background-image: linear-gradient(135deg, #0046DB 0%, #0072BD 52%, #009E8E 100%);
+}
+
+.wp-text-gradient {
+  background-image: linear-gradient(125deg, #0052FF 0%, #0084D6 55%, #00B09B 100%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+}
+
+.bg-hero-atmosphere {
+  background-color: #FFFFFF;
+  background-image:
+    radial-gradient(70% 55% at 15% 0%, rgba(0, 82, 255, 0.08) 0%, transparent 65%),
+    radial-gradient(60% 50% at 88% 8%, rgba(0, 181, 163, 0.09) 0%, transparent 65%),
+    linear-gradient(to right, rgba(15, 23, 42, 0.03) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(15, 23, 42, 0.03) 1px, transparent 1px);
+  background-size: 100% 100%, 100% 100%, 48px 48px, 48px 48px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}
