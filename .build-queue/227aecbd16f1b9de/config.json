@@ -1,0 +1,13 @@
+{
+  "appName": "Apna Tiffin",
+  "packageName": "com.apnatiffin.customer",
+  "versionName": "5.0",
+  "versionCode": 5,
+  "minSdkVersion": 24,
+  "targetSdkVersion": 35,
+  "splitAbi": true,
+  "splitDensity": true,
+  "splitLanguage": true,
+  "keyAlias": "upload-key",
+  "organization": "WPWebpole"
+}
