@@ -427,33 +427,50 @@ jobs:
                   </resources>
               """))
 
-          # Write AndroidManifest.xml
-          with open(os.path.join(main_dir, "AndroidManifest.xml"), "w", encoding="utf-8") as f:
-              f.write(textwrap.dedent("""\
-                  <?xml version="1.0" encoding="utf-8"?>
-                  <manifest xmlns:android="http://schemas.android.com/apk/res/android">
-                      <uses-permission android:name="android.permission.INTERNET" />
-                      <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+          # Write AndroidManifest.xml with allowlisted user-selected permissions
+          perms = cfg.get("permissions") if isinstance(cfg.get("permissions"), dict) else {}
+          perm_internet = True if "internet" not in perms else bool(perms.get("internet"))
+          perm_camera = bool(perms.get("camera", False))
+          perm_fine_location = bool(perms.get("accessFineLocation", False))
 
-                      <application
-                          android:allowBackup="true"
-                          android:icon="@mipmap/ic_launcher"
-                          android:label="@string/app_name"
-                          android:supportsRtl="true"
-                          android:usesCleartextTraffic="false"
-                          android:theme="@android:style/Theme.DeviceDefault.Light.NoActionBar">
-                          <activity
-                              android:name="com.wpwebpole.runtime.WebAppActivity"
-                              android:exported="true"
-                              android:configChanges="orientation|screenSize|keyboardHidden">
-                              <intent-filter>
-                                  <action android:name="android.intent.action.MAIN" />
-                                  <category android:name="android.intent.category.LAUNCHER" />
-                              </intent-filter>
-                          </activity>
-                      </application>
-                  </manifest>
-              """))
+          manifest_perm_lines = []
+          if perm_internet:
+              manifest_perm_lines.append('    <uses-permission android:name="android.permission.INTERNET" />')
+              manifest_perm_lines.append('    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />')
+          if perm_camera:
+              manifest_perm_lines.append('    <uses-permission android:name="android.permission.CAMERA" />')
+              manifest_perm_lines.append('    <uses-feature android:name="android.hardware.camera" android:required="false" />')
+          if perm_fine_location:
+              manifest_perm_lines.append('    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />')
+              manifest_perm_lines.append('    <uses-feature android:name="android.hardware.location.gps" android:required="false" />')
+
+          perm_block = ("\n".join(manifest_perm_lines) + "\n") if manifest_perm_lines else ""
+
+          with open(os.path.join(main_dir, "AndroidManifest.xml"), "w", encoding="utf-8") as f:
+              f.write(
+                  '<?xml version="1.0" encoding="utf-8"?>\n'
+                  '<manifest xmlns:android="http://schemas.android.com/apk/res/android">\n'
+                  + perm_block
+                  + '\n'
+                  + '    <application\n'
+                  + '        android:allowBackup="true"\n'
+                  + '        android:icon="@mipmap/ic_launcher"\n'
+                  + '        android:label="@string/app_name"\n'
+                  + '        android:supportsRtl="true"\n'
+                  + '        android:usesCleartextTraffic="false"\n'
+                  + '        android:theme="@android:style/Theme.DeviceDefault.Light.NoActionBar">\n'
+                  + '        <activity\n'
+                  + '            android:name="com.wpwebpole.runtime.WebAppActivity"\n'
+                  + '            android:exported="true"\n'
+                  + '            android:configChanges="orientation|screenSize|keyboardHidden">\n'
+                  + '            <intent-filter>\n'
+                  + '                <action android:name="android.intent.action.MAIN" />\n'
+                  + '                <category android:name="android.intent.category.LAUNCHER" />\n'
+                  + '            </intent-filter>\n'
+                  + '        </activity>\n'
+                  + '    </application>\n'
+                  + '</manifest>\n'
+              )
 
           # Write real Java WebAppActivity.java
           entry_url = f"file:///android_asset/www/{entry_html}"
@@ -463,6 +480,8 @@ jobs:
 
                   import android.app.Activity;
                   import android.os.Bundle;
+                  import android.webkit.GeolocationPermissions;
+                  import android.webkit.PermissionRequest;
                   import android.webkit.WebChromeClient;
                   import android.webkit.WebSettings;
                   import android.webkit.WebView;
@@ -478,11 +497,39 @@ jobs:
                           WebSettings settings = webView.getSettings();
                           settings.setJavaScriptEnabled(true);
                           settings.setDomStorageEnabled(true);
+                          settings.setGeolocationEnabled({"true" if perm_fine_location else "false"});
                           settings.setAllowFileAccess(true);
                           settings.setAllowFileAccessFromFileURLs(true);
                           settings.setAllowUniversalAccessFromFileURLs(true);
                           webView.setWebViewClient(new WebViewClient());
-                          webView.setWebChromeClient(new WebChromeClient());
+                          webView.setWebChromeClient(new WebChromeClient() {{
+                              @Override
+                              public void onPermissionRequest(final PermissionRequest request) {{
+                                  runOnUiThread(() -> {{
+                                      if ({"true" if perm_camera else "false"}) {{
+                                          java.util.List<String> allowed = new java.util.ArrayList<>();
+                                          for (String r : request.getResources()) {{
+                                              if (PermissionRequest.RESOURCE_VIDEO_CAPTURE.equals(r)) {{
+                                                  allowed.add(r);
+                                              }}
+                                          }}
+                                          if (!allowed.isEmpty()) {{
+                                              request.grant(allowed.toArray(new String[0]));
+                                              return;
+                                          }}
+                                      }}
+                                      request.deny();
+                                  }});
+                              }}
+
+                              @Override
+                              public void onGeolocationPermissionsShowPrompt(
+                                  String origin,
+                                  GeolocationPermissions.Callback callback
+                              ) {{
+                                  callback.invoke(origin, {"true" if perm_fine_location else "false"}, false);
+                              }}
+                          }});
                           webView.loadUrl({json.dumps(entry_url)});
                           setContentView(webView);
                       }}
