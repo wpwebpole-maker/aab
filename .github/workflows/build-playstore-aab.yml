@@ -60,8 +60,57 @@ jobs:
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           python3 - <<'PY'
-          import base64, json, os, re, shutil, subprocess, sys, zipfile
+          import base64, json, os, re, shutil, struct, subprocess, sys, textwrap, zipfile, zlib
           from xml.sax.saxutils import escape as xml_escape
+
+          def png_chunk(chunk_type: bytes, data: bytes) -> bytes:
+              crc = zlib.crc32(chunk_type + data) & 0xFFFFFFFF
+              return struct.pack(">I", len(data)) + chunk_type + data + struct.pack(">I", crc)
+
+          def make_valid_gradient_png(size: int) -> bytes:
+              """Generate a 100% spec-compliant 32-bit RGBA PNG with valid CRC32 & zlib."""
+              rows = []
+              for y in range(size):
+                  row = bytearray([0])  # filter type 0 (None)
+                  ty = y / max(1, size - 1)
+                  for x in range(size):
+                      tx = x / max(1, size - 1)
+                      t = (tx * 0.65) + (ty * 0.35)
+                      # WPWebpole Royal Blue (#0052FF) -> Teal (#00B5A3)
+                      r = 0
+                      g = int(82 + (181 - 82) * t)
+                      b = int(255 + (163 - 255) * t)
+                      # Clean crisp white inner square badge motif
+                      dx = abs(x - (size - 1) / 2.0)
+                      dy = abs(y - (size - 1) / 2.0)
+                      if size * 0.14 <= dx <= size * 0.24 and dy <= size * 0.24:
+                          r, g, b = 255, 255, 255
+                      elif dy <= size * 0.24 and dx <= size * 0.05 and y >= size * 0.42:
+                          r, g, b = 255, 255, 255
+                      row.extend((r, g, b, 255))
+                  rows.append(bytes(row))
+              raw = b"".join(rows)
+              ihdr = struct.pack(">IIBBBBB", size, size, 8, 6, 0, 0, 0)
+              return (
+                  b"\x89PNG\r\n\x1a\n"
+                  + png_chunk(b"IHDR", ihdr)
+                  + png_chunk(b"IDAT", zlib.compress(raw, 6))
+                  + png_chunk(b"IEND", b"")
+              )
+
+          def is_valid_png_file(path: str) -> bool:
+              try:
+                  with open(path, "rb") as f:
+                      data = f.read()
+                  return (
+                      len(data) >= 67
+                      and data.startswith(b"\x89PNG\r\n\x1a\n")
+                      and b"IHDR" in data[:32]
+                      and b"IDAT" in data
+                      and b"IEND" in data[-24:]
+                  )
+              except Exception:
+                  return False
 
           job_id = os.environ["JOB_ID"]
           queue_dir = os.path.abspath(os.path.join(".build-queue", job_id))
@@ -81,6 +130,7 @@ jobs:
           ver_code = max(1, min(2100000000, int(cfg.get("versionCode", 1))))
           min_sdk = max(21, min(34, int(cfg.get("minSdkVersion", 24))))
           target_sdk = max(33, min(35, int(cfg.get("targetSdkVersion", 34))))
+          compile_sdk = max(34, target_sdk)
           if min_sdk > target_sdk:
               min_sdk = target_sdk
 
@@ -100,8 +150,12 @@ jobs:
           os.makedirs(www_dir, exist_ok=True)
           os.makedirs(res_values_dir, exist_ok=True)
 
-          # Safely unpack user ZIP into app/src/main/assets/www/
+          # Safely unpack user ZIP into app/src/main/assets/www/ and detect embedded PNG launcher icon
           payload_zip = os.path.join(queue_dir, "payload.zip")
+          detected_zip_icon = os.path.join(queue_dir, "detected-zip-icon.png")
+          best_icon_member = None
+          best_icon_score = -1
+
           with zipfile.ZipFile(payload_zip, "r") as zf:
               members = [
                   m for m in zf.infolist()
@@ -120,17 +174,60 @@ jobs:
                   if all(n.startswith(cand) for n in names):
                       prefix = cand
 
-              # Also strip leading dist/, build/, or www/ if all web files live inside it
               stripped_names = [n[len(prefix):] for n in names]
-              for sub in ("dist/", "build/", "www/", "public/"):
-                  if stripped_names and all(n.startswith(sub) for n in stripped_names):
-                      prefix += sub
+
+              # Look for best launcher icon PNG inside ZIP
+              for m in members:
+                  low = m.filename.lower()
+                  if not low.endswith(".png"):
+                      continue
+                  score = 0
+                  if "ic_launcher" in low and "round" not in low:
+                      score += 50
+                  elif "ic_launcher" in low or "app_icon" in low or "icon" in low:
+                      score += 30
+                  if "xxxhdpi" in low:
+                      score += 25
+                  elif "xxhdpi" in low:
+                      score += 20
+                  elif "xhdpi" in low:
+                      score += 15
+                  elif "hdpi" in low:
+                      score += 10
+                  if score > best_icon_score and m.file_size > 100:
+                      best_icon_score = score
+                      best_icon_member = m
+
+              if best_icon_member is not None:
+                  with zf.open(best_icon_member, "r") as src, open(detected_zip_icon, "wb") as dst:
+                      shutil.copyfileobj(src, dst)
+                  if not is_valid_png_file(detected_zip_icon):
+                      os.remove(detected_zip_icon)
+
+              # Detect nested web app directory (Capacitor, Cordova, Vite/React, Android WebView)
+              web_prefix = prefix
+              for sub in (
+                  "app/src/main/assets/public/",
+                  "app/src/main/assets/www/",
+                  "src/main/assets/public/",
+                  "src/main/assets/www/",
+                  "assets/public/",
+                  "assets/www/",
+                  "dist/",
+                  "build/",
+                  "www/",
+                  "public/",
+              ):
+                  if any(n.startswith(sub) and n.lower().endswith(".html") for n in stripped_names):
+                      web_prefix = prefix + sub
                       break
 
               entry_html = "index.html"
               found_htmls = []
               for m in members:
-                  rel = m.filename[len(prefix):].lstrip("/")
+                  if not m.filename.startswith(web_prefix):
+                      continue
+                  rel = m.filename[len(web_prefix):].lstrip("/")
                   if not rel or ".." in rel.split("/"):
                       continue
                   dest = os.path.realpath(os.path.join(www_dir, rel))
@@ -147,12 +244,30 @@ jobs:
               elif found_htmls:
                   entry_html = sorted(found_htmls, key=len)[0]
               else:
-                  # Fallback minimal index.html if archive had no HTML entry
                   with open(os.path.join(www_dir, "index.html"), "w", encoding="utf-8") as f:
-                      f.write(f"<!doctype html><html><body style='font-family:sans-serif;padding:32px'><h1>{xml_escape(app_name)}</h1></body></html>")
+                      f.write(
+                          f"<!doctype html><html><head><meta charset='utf-8'/>"
+                          f"<meta name='viewport' content='width=device-width,initial-scale=1'/>"
+                          f"<title>{xml_escape(app_name)}</title></head>"
+                          f"<body style='font-family:sans-serif;padding:32px;background:#0B1220;color:#fff'>"
+                          f"<h1>{xml_escape(app_name)}</h1><p>Version {xml_escape(ver_name)}</p></body></html>"
+                      )
 
-          # Generate launcher icons across all Android mipmap densities
-          icon_src = os.path.join(queue_dir, "icon.png")
+          # Generate 100% AAPT2-valid launcher icons across all Android mipmap densities
+          custom_icon = os.path.join(queue_dir, "icon.png")
+          icon_src = None
+          if is_valid_png_file(custom_icon):
+              icon_src = custom_icon
+          elif is_valid_png_file(detected_zip_icon):
+              icon_src = detected_zip_icon
+
+          has_pil = False
+          try:
+              from PIL import Image
+              has_pil = True
+          except Exception:
+              has_pil = False
+
           densities = [
               ("mipmap-mdpi", 48),
               ("mipmap-hdpi", 72),
@@ -164,38 +279,30 @@ jobs:
               out_dir = os.path.join(main_dir, "res", folder)
               os.makedirs(out_dir, exist_ok=True)
               out_png = os.path.join(out_dir, "ic_launcher.png")
-              if os.path.isfile(icon_src) and shutil.which("convert"):
-                  subprocess.run(
-                      ["convert", icon_src, "-resize", f"{size}x{size}!", out_png],
-                      check=True,
-                  )
-              elif os.path.isfile(icon_src):
-                  shutil.copyfile(icon_src, out_png)
-              else:
-                  # Generate clean WPWebpole blue icon via ImageMagick if available
-                  if shutil.which("convert"):
+              written = False
+              if icon_src and has_pil:
+                  try:
+                      with Image.open(icon_src) as im:
+                          im.convert("RGBA").resize((size, size)).save(out_png, format="PNG")
+                      written = is_valid_png_file(out_png)
+                  except Exception:
+                      written = False
+              elif icon_src and shutil.which("convert"):
+                  try:
                       subprocess.run(
-                          [
-                              "convert", "-size", f"{size}x{size}",
-                              "gradient:#0052FF-#00B5A3",
-                              "-gravity", "center", "-fill", "white",
-                              "-pointsize", str(int(size * 0.42)),
-                              "-annotate", "+0+0", (app_name[:2] or "WP").upper(),
-                              out_png,
-                          ],
+                          ["convert", icon_src, "-resize", f"{size}x{size}!", f"PNG32:{out_png}"],
                           check=True,
                       )
-                  else:
-                      # 1x1 fallback PNG
-                      raw_png = bytes([
-                          0x89,0x50,0x4E,0x47,0x0D,0x0A,0x1A,0x0A,0x00,0x00,0x00,0x0D,0x49,0x48,0x44,0x52,
-                          0x00,0x00,0x00,0x01,0x00,0x00,0x00,0x01,0x08,0x02,0x00,0x00,0x00,0x90,0x77,0x53,
-                          0xDE,0x00,0x00,0x00,0x0C,0x49,0x44,0x41,0x54,0x08,0xD7,0x63,0x60,0x48,0xF2,0x0F,
-                          0x00,0x01,0x56,0x01,0x44,0xD4,0x6A,0xF2,0x7C,0x00,0x00,0x00,0x00,0x49,0x45,0x4E,
-                          0x44,0xAE,0x42,0x60,0x82
-                      ])
-                      with open(out_png, "wb") as f:
-                          f.write(raw_png)
+                      written = is_valid_png_file(out_png)
+                  except Exception:
+                      written = False
+              elif icon_src:
+                  shutil.copyfile(icon_src, out_png)
+                  written = is_valid_png_file(out_png)
+
+              if not written:
+                  with open(out_png, "wb") as f:
+                      f.write(make_valid_gradient_png(size))
 
           # Keystore setup: use permanent repo secret if provided, otherwise generate a valid release upload keystore
           keystore_path = os.path.join(app_dir, "upload-keystore.jks")
@@ -228,163 +335,170 @@ jobs:
 
           # Write settings.gradle.kts
           with open(os.path.join(proj_dir, "settings.gradle.kts"), "w", encoding="utf-8") as f:
-              f.write("""pluginManagement {
-              repositories {
-                  google()
-                  mavenCentral()
-                  gradlePluginPortal()
-              }
-          }
-          dependencyResolutionManagement {
-              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
-              repositories {
-                  google()
-                  mavenCentral()
-              }
-          }
-          rootProject.name = "WPWebpoleBundle"
-          include(":app")
-          """)
+              f.write(textwrap.dedent("""\
+                  pluginManagement {
+                      repositories {
+                          google()
+                          mavenCentral()
+                          gradlePluginPortal()
+                      }
+                  }
+                  dependencyResolutionManagement {
+                      repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+                      repositories {
+                          google()
+                          mavenCentral()
+                      }
+                  }
+                  rootProject.name = "WPWebpoleBundle"
+                  include(":app")
+              """))
 
           # Write root build.gradle.kts
           with open(os.path.join(proj_dir, "build.gradle.kts"), "w", encoding="utf-8") as f:
-              f.write("""plugins {
-              id("com.android.application") version "8.5.2" apply false
-          }
-          """)
+              f.write(textwrap.dedent("""\
+                  plugins {
+                      id("com.android.application") version "8.5.2" apply false
+                  }
+              """))
 
           # Write gradle.properties
           with open(os.path.join(proj_dir, "gradle.properties"), "w", encoding="utf-8") as f:
-              f.write("""org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
-          android.useAndroidX=true
-          android.nonTransitiveRClass=true
-          """)
+              f.write(textwrap.dedent("""\
+                  org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
+                  android.useAndroidX=true
+                  android.nonTransitiveRClass=true
+              """))
 
           # Write app/build.gradle.kts
           with open(os.path.join(app_dir, "build.gradle.kts"), "w", encoding="utf-8") as f:
-              f.write(f"""plugins {{
-              id("com.android.application")
-          }}
-
-          android {{
-              namespace = {json.dumps(pkg)}
-              compileSdk = {target_sdk}
-
-              defaultConfig {{
-                  applicationId = {json.dumps(pkg)}
-                  minSdk = {min_sdk}
-                  targetSdk = {target_sdk}
-                  versionCode = {ver_code}
-                  versionName = {json.dumps(ver_name)}
-              }}
-
-              signingConfigs {{
-                  create("release") {{
-                      storeFile = file("upload-keystore.jks")
-                      storePassword = {json.dumps(ks_pass)}
-                      keyAlias = {json.dumps(ks_alias)}
-                      keyPassword = {json.dumps(ks_key_pass)}
+              f.write(textwrap.dedent(f"""\
+                  plugins {{
+                      id("com.android.application")
                   }}
-              }}
 
-              buildTypes {{
-                  release {{
-                      isMinifyEnabled = false
-                      signingConfig = signingConfigs.getByName("release")
+                  android {{
+                      namespace = {json.dumps(pkg)}
+                      compileSdk = {compile_sdk}
+
+                      defaultConfig {{
+                          applicationId = {json.dumps(pkg)}
+                          minSdk = {min_sdk}
+                          targetSdk = {target_sdk}
+                          versionCode = {ver_code}
+                          versionName = {json.dumps(ver_name)}
+                      }}
+
+                      signingConfigs {{
+                          create("release") {{
+                              storeFile = file("upload-keystore.jks")
+                              storePassword = {json.dumps(ks_pass)}
+                              keyAlias = {json.dumps(ks_alias)}
+                              keyPassword = {json.dumps(ks_key_pass)}
+                          }}
+                      }}
+
+                      buildTypes {{
+                          release {{
+                              isMinifyEnabled = false
+                              signingConfig = signingConfigs.getByName("release")
+                          }}
+                      }}
+
+                      bundle {{
+                          abi {{ enableSplit = {"true" if split_abi else "false"} }}
+                          density {{ enableSplit = {"true" if split_density else "false"} }}
+                          language {{ enableSplit = {"true" if split_lang else "false"} }}
+                      }}
+
+                      compileOptions {{
+                          sourceCompatibility = JavaVersion.VERSION_17
+                          targetCompatibility = JavaVersion.VERSION_17
+                      }}
                   }}
-              }}
-
-              bundle {{
-                  abi {{ enableSplit = {"true" if split_abi else "false"} }}
-                  density {{ enableSplit = {"true" if split_density else "false"} }}
-                  language {{ enableSplit = {"true" if split_lang else "false"} }}
-              }}
-
-              compileOptions {{
-                  sourceCompatibility = JavaVersion.VERSION_17
-                  targetCompatibility = JavaVersion.VERSION_17
-              }}
-          }}
-          """)
+              """))
 
           # Write res/values/strings.xml
           with open(os.path.join(res_values_dir, "strings.xml"), "w", encoding="utf-8") as f:
-              f.write(f"""<?xml version="1.0" encoding="utf-8"?>
-          <resources>
-              <string name="app_name">{xml_escape(app_name)}</string>
-          </resources>
-          """)
+              f.write(textwrap.dedent(f"""\
+                  <?xml version="1.0" encoding="utf-8"?>
+                  <resources>
+                      <string name="app_name">{xml_escape(app_name)}</string>
+                  </resources>
+              """))
 
           # Write AndroidManifest.xml
           with open(os.path.join(main_dir, "AndroidManifest.xml"), "w", encoding="utf-8") as f:
-              f.write("""<?xml version="1.0" encoding="utf-8"?>
-          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
-              <uses-permission android:name="android.permission.INTERNET" />
-              <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+              f.write(textwrap.dedent("""\
+                  <?xml version="1.0" encoding="utf-8"?>
+                  <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+                      <uses-permission android:name="android.permission.INTERNET" />
+                      <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
 
-              <application
-                  android:allowBackup="true"
-                  android:icon="@mipmap/ic_launcher"
-                  android:label="@string/app_name"
-                  android:supportsRtl="true"
-                  android:usesCleartextTraffic="false"
-                  android:theme="@android:style/Theme.DeviceDefault.Light.NoActionBar">
-                  <activity
-                      android:name="com.wpwebpole.runtime.WebAppActivity"
-                      android:exported="true"
-                      android:configChanges="orientation|screenSize|keyboardHidden">
-                      <intent-filter>
-                          <action android:name="android.intent.action.MAIN" />
-                          <category android:name="android.intent.category.LAUNCHER" />
-                      </intent-filter>
-                  </activity>
-              </application>
-          </manifest>
-          """)
+                      <application
+                          android:allowBackup="true"
+                          android:icon="@mipmap/ic_launcher"
+                          android:label="@string/app_name"
+                          android:supportsRtl="true"
+                          android:usesCleartextTraffic="false"
+                          android:theme="@android:style/Theme.DeviceDefault.Light.NoActionBar">
+                          <activity
+                              android:name="com.wpwebpole.runtime.WebAppActivity"
+                              android:exported="true"
+                              android:configChanges="orientation|screenSize|keyboardHidden">
+                              <intent-filter>
+                                  <action android:name="android.intent.action.MAIN" />
+                                  <category android:name="android.intent.category.LAUNCHER" />
+                              </intent-filter>
+                          </activity>
+                      </application>
+                  </manifest>
+              """))
 
           # Write real Java WebAppActivity.java
           entry_url = f"file:///android_asset/www/{entry_html}"
           with open(os.path.join(java_pkg_dir, "WebAppActivity.java"), "w", encoding="utf-8") as f:
-              f.write(f"""package com.wpwebpole.runtime;
+              f.write(textwrap.dedent(f"""\
+                  package com.wpwebpole.runtime;
 
-          import android.app.Activity;
-          import android.os.Bundle;
-          import android.webkit.WebChromeClient;
-          import android.webkit.WebSettings;
-          import android.webkit.WebView;
-          import android.webkit.WebViewClient;
+                  import android.app.Activity;
+                  import android.os.Bundle;
+                  import android.webkit.WebChromeClient;
+                  import android.webkit.WebSettings;
+                  import android.webkit.WebView;
+                  import android.webkit.WebViewClient;
 
-          public class WebAppActivity extends Activity {{
-              private WebView webView;
+                  public class WebAppActivity extends Activity {{
+                      private WebView webView;
 
-              @Override
-              protected void onCreate(Bundle savedInstanceState) {{
-                  super.onCreate(savedInstanceState);
-                  webView = new WebView(this);
-                  WebSettings settings = webView.getSettings();
-                  settings.setJavaScriptEnabled(true);
-                  settings.setDomStorageEnabled(true);
-                  settings.setAllowFileAccess(true);
-                  settings.setAllowFileAccessFromFileURLs(true);
-                  settings.setAllowUniversalAccessFromFileURLs(true);
-                  webView.setWebViewClient(new WebViewClient());
-                  webView.setWebChromeClient(new WebChromeClient());
-                  webView.loadUrl({json.dumps(entry_url)});
-                  setContentView(webView);
-              }}
+                      @Override
+                      protected void onCreate(Bundle savedInstanceState) {{
+                          super.onCreate(savedInstanceState);
+                          webView = new WebView(this);
+                          WebSettings settings = webView.getSettings();
+                          settings.setJavaScriptEnabled(true);
+                          settings.setDomStorageEnabled(true);
+                          settings.setAllowFileAccess(true);
+                          settings.setAllowFileAccessFromFileURLs(true);
+                          settings.setAllowUniversalAccessFromFileURLs(true);
+                          webView.setWebViewClient(new WebViewClient());
+                          webView.setWebChromeClient(new WebChromeClient());
+                          webView.loadUrl({json.dumps(entry_url)});
+                          setContentView(webView);
+                      }}
 
-              @Override
-              public void onBackPressed() {{
-                  if (webView != null && webView.canGoBack()) {{
-                      webView.goBack();
-                  }} else {{
-                      super.onBackPressed();
+                      @Override
+                      public void onBackPressed() {{
+                          if (webView != null && webView.canGoBack()) {{
+                              webView.goBack();
+                          }} else {{
+                              super.onBackPressed();
+                          }}
+                      }}
                   }}
-              }}
-          }}
-          """)
+              """))
 
-          print("Generated Android Gradle project for:", pkg, "entry:", entry_url)
+          print("Generated Android Gradle project for:", pkg, "compileSdk:", compile_sdk, "entry:", entry_url, "icon:", icon_src or "generated-png")
           PY
 
       - name: Compile Release Android App Bundle (.aab) with Gradle & Android SDK
